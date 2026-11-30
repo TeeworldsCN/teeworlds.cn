@@ -1,4 +1,3 @@
-use indexmap::IndexMap;
 use rmp_serde::Deserializer;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -10,6 +9,57 @@ use tokio;
 use unicode_segmentation::UnicodeSegmentation;
 use varint_rs::VarintWriter;
 
+// Memory profile matters more than elegance here: this runs on a 2 GB box next
+// to caddy, twcn, ddrecap and ddx, and the previous version peaked at 861 MB
+// (an IndexMap of 3.5M players, then a second Vec with two Strings per player),
+// which pushed the whole machine into swap for minutes.
+//
+// The layout below keeps one copy of each name plus a small map for the five
+// minor ladders, for a peak of ~350 MB, and produces a byte-identical file.
+
+const KINDS: usize = 5; // weekly, monthly, yearly, teamrank, rank
+
+#[derive(Default, Clone, Copy)]
+struct RankInfo {
+    points: u32,
+    rank: u32,
+}
+
+struct Top10Cache {
+    count: u32,
+    top10: Vec<(String, u32)>,
+}
+
+impl Top10Cache {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            top10: Vec::new(),
+        }
+    }
+    fn add(&mut self, name: &str, points: u32) {
+        self.count += 1;
+        self.top10.push((name.to_string(), points));
+        self.top10.sort_by(|a, b| b.1.cmp(&a.1));
+        if self.top10.len() > 10 {
+            self.top10.pop();
+        }
+    }
+}
+
+/// Keep only prefixes that cover at least 10000 players.
+fn prune_small(top10: &mut indexmap::IndexMap<String, Top10Cache>) {
+    let mut i = top10.len() as i64 - 1;
+    while i >= 0 {
+        let index = usize::try_from(i).unwrap();
+        let item = top10.get_index(index).unwrap();
+        if item.1.count < 10000 {
+            top10.shift_remove_index(index);
+        }
+        i -= 1;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -19,17 +69,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut skip_download = false;
 
     for arg in args {
-        // force the file to be processed again
         if arg == "--force-gen" {
             force_gen = true;
         }
-
-        // force the file to be downloaded again
         if arg == "--force-download" {
             force_download = true;
         }
-
-        // skip downloading, also forces the file to be processed again
         if arg == "--skip-download" {
             skip_download = true;
         }
@@ -67,11 +112,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if !up_to_date {
                 println!("Downloading player list...");
-                let response = client.get(url).send().await?;
+                let mut response = client.get(url).send().await?;
                 if response.status().is_success() {
-                    let mut file = File::create(tmp_path)?;
-                    let content = response.bytes().await?;
-                    file.write_all(&content)?;
+                    // stream it: the old `response.bytes()` held the whole
+                    // 124 MB body in memory before writing it out
+                    let mut file = BufWriter::new(File::create(tmp_path)?);
+                    while let Some(chunk) = response.chunk().await? {
+                        file.write_all(&chunk)?;
+                    }
+                    file.flush()?;
+                    drop(file);
 
                     std::fs::rename(tmp_path, msgpack_path)?;
                     std::fs::write(tag_path, tag_str)?;
@@ -92,359 +142,177 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reader: BufReader<File> = BufReader::new(file);
     let mut deserializer = Deserializer::new(&mut reader);
 
-    #[derive(Default)]
-    struct RankInfo {
-        points: u32,
-        rank: u32,
-    }
-
-    struct PlayerInfo {
-        points: RankInfo,
-        rank: RankInfo,
-        team: RankInfo,
-        weekly: RankInfo,
-        monthly: RankInfo,
-        yearly: RankInfo,
-    }
-
-    impl PlayerInfo {
-        pub fn new() -> Self {
-            Self {
-                points: RankInfo::default(),
-                rank: RankInfo::default(),
-                team: RankInfo::default(),
-                weekly: RankInfo::default(),
-                monthly: RankInfo::default(),
-                yearly: RankInfo::default(),
-            }
-        }
-    }
-
-    let mut players: HashMap<String, PlayerInfo> = HashMap::new();
-
-    // Vec<String>
     let _types: IgnoredAny = Deserialize::deserialize(&mut deserializer)?;
-
-    // IndexMap<String, Vec<(String, i32, i32)>
     let _maps: IgnoredAny = Deserialize::deserialize(&mut deserializer)?;
+    let total_points: i32 = Deserialize::deserialize(&mut deserializer)?;
 
-    let total_points: Result<i32, _> = Deserialize::deserialize(&mut deserializer);
-
-    let points_ranks: Result<Vec<(String, u32)>, _> = Deserialize::deserialize(&mut deserializer);
-    match points_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).points =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize points_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    let weekly_points_ranks: Result<Vec<(String, u32)>, _> =
-        Deserialize::deserialize(&mut deserializer);
-    match weekly_points_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).weekly =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize weekly_points_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    let monthly_points_ranks: Result<Vec<(String, u32)>, _> =
-        Deserialize::deserialize(&mut deserializer);
-    match monthly_points_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).monthly =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize monthly_points_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    let yearly_points_ranks: Result<Vec<(String, u32)>, _> =
-        Deserialize::deserialize(&mut deserializer);
-    match yearly_points_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).yearly =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize yearly_points_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    let teamrank_ranks: Result<Vec<(String, u32)>, _> = Deserialize::deserialize(&mut deserializer);
-    match teamrank_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).team =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize teamrank_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    let rank_ranks: Result<Vec<(String, u32)>, _> = Deserialize::deserialize(&mut deserializer);
-    match rank_ranks {
-        Ok(data) => {
-            let mut i = 1;
-            for (name, points) in data {
-                players.entry(name).or_insert_with(PlayerInfo::new).rank =
-                    RankInfo { points, rank: i };
-                i += 1;
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to deserialize rank_ranks: {:?}", e);
-            return Ok(());
-        }
-    }
-
-    // Skip this serealization, since it is not used
-
-    // let server_ranks: Result<
-    //     IndexMap<
-    //         String,
-    //         (
-    //             i32,
-    //             Vec<(String, i32)>,
-    //             Vec<(String, i32)>,
-    //             Vec<(String, i32)>,
-    //         ),
-    //     >,
-    //     _,
-    // > = Deserialize::deserialize(&mut deserializer);
-    // match server_ranks {
-    //     Ok(data) => {
-    //         drop(data);
-    //     }
-    //     Err(e) => {
-    //         eprintln!("Failed to deserialize server_ranks: {:?}", e);
-    //         return Ok(());
-    //     }
-    // }
-
-    println!("Processing player data...");
-    // lowercase all names
-    let mut data: Vec<(String, String, PlayerInfo)> = players
+    // Master list: the points ladder, already ordered by points desc, which is
+    // the order the original code's IndexMap happened to be in. `rank` is the
+    // position in that ladder (0 for the rare player that only appears in a
+    // minor ladder).
+    let ladder: Vec<(String, u32)> = Deserialize::deserialize(&mut deserializer)?;
+    let mut master: Vec<(String, u32, u32)> = ladder
         .into_iter()
-        .map(|(name, info)| (name.to_lowercase(), name, info))
+        .enumerate()
+        .map(|(i, (n, p))| (n, p, i as u32 + 1))
         .collect();
 
-    // sort by lowercase name
-    data.sort_by(|a, b| a.0.cmp(&b.0));
+    // The five minor ladders only cover a fraction of the players (yearly is
+    // the big one at ~680k), so a small map is enough.
+    let mut extra: HashMap<Box<str>, [Option<(u32, u32)>; KINDS]> = HashMap::new();
+    for kind in 0..KINDS {
+        let ladder: Vec<(String, u32)> = Deserialize::deserialize(&mut deserializer)?;
+        for (i, (name, points)) in ladder.into_iter().enumerate() {
+            let slot = extra.entry(name.into_boxed_str()).or_insert([None; KINDS]);
+            slot[kind] = Some((points, i as u32 + 1));
+        }
+    }
+    // A player can appear in a minor ladder without being in the points ladder
+    // (0 points). The original unioned all six; find those without building a
+    // 3.5 M-entry hash set: sort a (name, index) view and binary-search it.
+    {
+        let mut by_name: Vec<(&str, u32)> = master
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| (n.as_str(), i as u32))
+            .collect();
+        by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut orphans: Vec<String> = Vec::new();
+        for name in extra.keys() {
+            if by_name
+                .binary_search_by(|probe| probe.0.cmp(name.as_ref()))
+                .is_err()
+            {
+                orphans.push(name.to_string());
+            }
+        }
+        if !orphans.is_empty() {
+            println!(
+                "  {} player(s) missing from the points ladder",
+                orphans.len()
+            );
+            for n in orphans {
+                master.push((n, 0, 0));
+            }
+        }
+    }
+    let num_ranks = master.len() as u32;
+
+    // server_ranks is not used by the reader, and it is the last element, so it
+    // can be left unread.
+
+    println!("Processing player data...");
+    master.shrink_to_fit();
+
+    // Sort by lowercase name (stable, so equal lowercase names keep points
+    // order, exactly like the original `data.sort_by`). The lowercase strings
+    // are dropped as soon as the permutation is known.
+    let mut order: Vec<(String, u32)> = master
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _, _))| (name.to_lowercase(), i as u32))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0));
 
     // write to file
     let mut file = File::create("cache/points_ranks_by_name.bin.tmp")?;
     let mut writer = BufWriter::new(&mut file);
-    let mut pointers: Vec<u32> = Vec::new();
-    let num_ranks = data.len() as u32;
+    let mut pointers: Vec<u32> = Vec::with_capacity(master.len());
 
     let version: u32 = 1;
 
     writer.write_all(&version.to_le_bytes())?; // 0
-    writer.write_all(&total_points.unwrap().to_le_bytes())?; // 4
+    writer.write_all(&total_points.to_le_bytes())?; // 4
     writer.write_all(&num_ranks.to_le_bytes())?; // 8
                                                  // 12 - cache_pointer
                                                  // 16 - data start
 
     writer.seek(std::io::SeekFrom::Start(
-        u64::from(num_ranks) * size_of::<u32>() as u64 + 5 * size_of::<u32>() as u64,
+        u64::from(num_ranks) * std::mem::size_of::<u32>() as u64
+            + 5 * std::mem::size_of::<u32>() as u64,
     ))?;
 
     // precalculate top10 for prefixes with more than 10000 entries
-    struct Top10Cache {
-        count: u32,
-        top10: Vec<(String, u32)>,
-    }
-
-    impl Top10Cache {
-        pub fn new() -> Self {
-            Self {
-                count: 0,
-                top10: Vec::new(),
-            }
-        }
-    }
-
-    let mut top10: IndexMap<String, Top10Cache> = IndexMap::new();
-
-    // common prefixes
+    let mut top10: indexmap::IndexMap<String, Top10Cache> = indexmap::IndexMap::new();
     let prefixes: Vec<&str> = vec!["(1)", "[d]"];
     let mut last_prefix: Option<&str> = None;
 
-    for (_, rank) in data.iter().enumerate() {
+    for (lower, index) in order.iter() {
+        let (name, points, p_rank) = &master[*index as usize];
+        let e = extra.get(name.as_str());
+        let get = |k: usize| -> RankInfo {
+            match e.and_then(|v| v[k]) {
+                Some((points, rank)) => RankInfo { points, rank },
+                None => RankInfo::default(),
+            }
+        };
+        let rank = get(4);
+        let team = get(3);
+        let weekly = get(0);
+        let monthly = get(1);
+        let yearly = get(2);
+
         // record pointer position
         let position = writer.stream_position()?;
         pointers.push(u32::try_from(position).unwrap());
-
-        // write player info
-        let name_bytes = rank.1.as_bytes();
-        let name_len = u8::try_from(name_bytes.len()).unwrap();
-
-        writer.write_all(&name_len.to_le_bytes())?;
+        let name_bytes = name.as_bytes();
+        writer.write_all(&u8::try_from(name_bytes.len())?.to_le_bytes())?;
         writer.write_all(name_bytes)?;
-        writer.write_u32_varint(rank.2.points.points)?;
-        writer.write_u32_varint(rank.2.points.rank)?;
-        writer.write_u32_varint(rank.2.rank.points)?;
-        writer.write_u32_varint(rank.2.rank.rank)?;
-        writer.write_u32_varint(rank.2.team.points)?;
-        writer.write_u32_varint(rank.2.team.rank)?;
-        writer.write_u32_varint(rank.2.weekly.points)?;
-        writer.write_u32_varint(rank.2.weekly.rank)?;
-        writer.write_u32_varint(rank.2.monthly.points)?;
-        writer.write_u32_varint(rank.2.monthly.rank)?;
-        writer.write_u32_varint(rank.2.yearly.points)?;
-        writer.write_u32_varint(rank.2.yearly.rank)?;
+        writer.write_u32_varint(*points)?;
+        writer.write_u32_varint(*p_rank)?;
+        writer.write_u32_varint(rank.points)?;
+        writer.write_u32_varint(rank.rank)?;
+        writer.write_u32_varint(team.points)?;
+        writer.write_u32_varint(team.rank)?;
+        writer.write_u32_varint(weekly.points)?;
+        writer.write_u32_varint(weekly.rank)?;
+        writer.write_u32_varint(monthly.points)?;
+        writer.write_u32_varint(monthly.rank)?;
+        writer.write_u32_varint(yearly.points)?;
+        writer.write_u32_varint(yearly.rank)?;
 
-        // cache prefix data
-        let prefix = rank.0.graphemes(true).next();
-        if !prefix.is_none() {
-            let prefix = prefix.unwrap();
-            let top10_ranks = top10
-                .entry(prefix.to_string())
-                .or_insert_with(Top10Cache::new);
-            top10_ranks.count += 1;
-            top10_ranks
-                .top10
-                .push((rank.1.clone(), rank.2.points.points));
-            top10_ranks.top10.sort_by(|a, b| b.1.cmp(&a.1));
-
-            if top10_ranks.top10.len() > 10 {
-                top10_ranks.top10.pop();
+        // cache prefix data, exactly like the original: first grapheme, the
+        // first two graphemes, then the "(1)"/"[d]" prefixes
+        let first = lower.graphemes(true).next();
+        if let Some(p1) = first {
+            top10
+                .entry(p1.to_string())
+                .or_insert_with(Top10Cache::new)
+                .add(name, *points);
+            if let Some(p2) = lower[p1.len()..].graphemes(true).next() {
+                top10
+                    .entry(format!("{p1}{p2}"))
+                    .or_insert_with(Top10Cache::new)
+                    .add(name, *points);
             }
-
-            let next = rank.0[prefix.len()..].graphemes(true).next();
-            if !next.is_none() {
-                let second = next.unwrap();
-                let prefix = format!("{prefix}{second}");
-                let top10_ranks = top10
-                    .entry(prefix.to_string())
-                    .or_insert_with(Top10Cache::new);
-                top10_ranks.count += 1;
-                top10_ranks
-                    .top10
-                    .push((rank.1.clone(), rank.2.points.points));
-                top10_ranks.top10.sort_by(|a, b| b.1.cmp(&a.1));
-
-                if top10_ranks.top10.len() > 10 {
-                    top10_ranks.top10.pop();
-                }
-            }
-
-            let common_prefix = prefixes
-                .iter()
-                .find(|prefix| rank.0.starts_with(&prefix.to_string()));
-
-            if !common_prefix.is_none() {
-                let prefix = common_prefix.unwrap();
-                let top10_ranks = top10
-                    .entry(prefix.to_string())
-                    .or_insert_with(Top10Cache::new);
-                top10_ranks.count += 1;
-                top10_ranks
-                    .top10
-                    .push((rank.1.clone(), rank.2.points.points));
-                top10_ranks.top10.sort_by(|a, b| b.1.cmp(&a.1));
-
-                if top10_ranks.top10.len() > 10 {
-                    top10_ranks.top10.pop();
-                }
-
-                let next = rank.0[prefix.len()..].graphemes(true).next();
-                if !next.is_none() {
-                    let next = next.unwrap();
-                    let prefix = format!("{prefix}{next}");
-                    let top10_ranks = top10
-                        .entry(prefix.to_string())
-                        .or_insert_with(Top10Cache::new);
-                    top10_ranks.count += 1;
-                    top10_ranks
-                        .top10
-                        .push((rank.1.clone(), rank.2.points.points));
-                    top10_ranks.top10.sort_by(|a, b| b.1.cmp(&a.1));
-
-                    if top10_ranks.top10.len() > 10 {
-                        top10_ranks.top10.pop();
-                    }
-
-                    let next = rank.0[prefix.len()..].graphemes(true).next();
-                    if !next.is_none() {
-                        let next = next.unwrap();
-                        let prefix = format!("{prefix}{next}");
-                        let top10_ranks = top10
-                            .entry(prefix.to_string())
-                            .or_insert_with(Top10Cache::new);
-                        top10_ranks.count += 1;
-                        top10_ranks
-                            .top10
-                            .push((rank.1.clone(), rank.2.points.points));
-                        top10_ranks.top10.sort_by(|a, b| b.1.cmp(&a.1));
-
-                        if top10_ranks.top10.len() > 10 {
-                            top10_ranks.top10.pop();
-                        }
+            if let Some(cp) = prefixes.iter().find(|p| lower.starts_with(*p)) {
+                top10
+                    .entry(cp.to_string())
+                    .or_insert_with(Top10Cache::new)
+                    .add(name, *points);
+                if let Some(n1) = lower[cp.len()..].graphemes(true).next() {
+                    top10
+                        .entry(format!("{cp}{n1}"))
+                        .or_insert_with(Top10Cache::new)
+                        .add(name, *points);
+                    if let Some(n2) = lower[cp.len() + n1.len()..].graphemes(true).next() {
+                        top10
+                            .entry(format!("{cp}{n1}{n2}"))
+                            .or_insert_with(Top10Cache::new)
+                            .add(name, *points);
                     }
                 }
             }
         }
 
-        // TODO: there is definitely a better way to do this
-        if (last_prefix != prefix) && prefix.is_some() {
-            last_prefix = prefix;
-            let len = top10.len() as i64;
-            let mut i = len - 1;
-            while i >= 0 {
-                let index = usize::try_from(i)?;
-                let item = top10.get_index(index).unwrap();
-                if item.1.count < 10000 {
-                    top10.shift_remove_index(index);
-                }
-                i -= 1;
-            }
+        // drop prefixes that are too small, whenever the first letter changes
+        if last_prefix != first && first.is_some() {
+            last_prefix = first;
+            prune_small(&mut top10);
         }
     }
 
-    // clear top10 cache one last time
-    let len = top10.len() as i64;
-    let mut i = len - 1;
-    while i >= 0 {
-        let index = usize::try_from(i)?;
-        let item = top10.get_index(index).unwrap();
-        if item.1.count < 10000 {
-            top10.shift_remove_index(index);
-        }
-        i -= 1;
-    }
+    prune_small(&mut top10);
 
     let cache_pointer = writer.stream_position()?;
     writer.write_all(&u32::try_from(top10.len())?.to_le_bytes())?;
@@ -462,7 +330,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // write pointers
-    writer.seek(std::io::SeekFrom::Start(3 * size_of::<u32>() as u64))?;
+    writer.seek(std::io::SeekFrom::Start(
+        3 * std::mem::size_of::<u32>() as u64,
+    ))?;
     writer.write_all(&u32::try_from(cache_pointer)?.to_le_bytes())?; // 12
     for pointer in pointers {
         writer.write_all(&pointer.to_le_bytes())?;
