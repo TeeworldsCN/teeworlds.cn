@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { afterNavigate, goto } from '$app/navigation';
+	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import Link from '$lib/components/Link.svelte';
@@ -157,6 +158,30 @@
 	let filterType = $state('all');
 	let sortType = $state('finish');
 	let copiedSkin = $state<string | null>(null);
+
+	// 地区服的三张卡片可以切「常玩服 / 国服」:常玩地区不是国服的人也能看国服名次。
+	// 选择存在浏览器里,下次打开还是这个。
+	const REGION_STORAGE_KEY = 'ddnet:player:region';
+	let showChn = $state(false);
+	// 常玩地区就是国服、或者自己就是国服玩家时,没有可切的东西
+	const hasChnToggle = $derived(data.ranks.some((rank) => !!rank.chn));
+
+	onMount(() => {
+		try {
+			if (window.localStorage.getItem(REGION_STORAGE_KEY) == 'chn') showChn = true;
+		} catch {
+			// 隐私模式 / 禁用存储时忽略
+		}
+	});
+
+	const switchRegion = (next: 'favorite' | 'chn') => {
+		showChn = next == 'chn';
+		try {
+			window.localStorage.setItem(REGION_STORAGE_KEY, next);
+		} catch {
+			// 隐私模式 / 禁用存储时忽略
+		}
+	};
 
 	// April fools
 	let toolPoints = $state(0);
@@ -516,6 +541,30 @@
 					flag={data.player.favorite_server.server}
 					tooltip="常玩地区：{data.player.favorite_server.server}"
 				/>
+				{#if hasChnToggle}
+					<span
+						class="ml-2 inline-flex rounded-md bg-slate-800 p-0.5 align-middle text-xs font-semibold"
+					>
+						<button
+							type="button"
+							class="cursor-pointer rounded px-2 py-1 transition-colors {showChn
+								? 'text-slate-400 hover:text-slate-200'
+								: 'bg-slate-600 text-white'}"
+							aria-pressed={!showChn}
+							title="看常玩地区的名次"
+							onclick={() => switchRegion('favorite')}>常玩服</button
+						>
+						<button
+							type="button"
+							class="cursor-pointer rounded px-2 py-1 transition-colors {showChn
+								? 'bg-slate-600 text-white'
+								: 'text-slate-400 hover:text-slate-200'}"
+							aria-pressed={showChn}
+							title="看国服的名次"
+							onclick={() => switchRegion('chn')}>国服</button
+						>
+					</span>
+				{/if}
 				{#if data.player.pending_unknown || data.player.pending_points}
 					<button
 						class="cursor-pointer text-sm font-semibold text-blue-300 hover:text-blue-400"
@@ -534,35 +583,36 @@
 
 			<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
 				{#each data.ranks as rank, i}
+					{@const shown = showChn && rank.chn ? rank.chn : rank}
+					{@const flag = shown.region || data.player.favorite_server.server}
 					<div
 						class="rounded-lg bg-slate-600 px-3 py-1 shadow-md sm:py-3"
-						class:opacity-50={!rank.rank.rank}
+						class:opacity-50={!shown.rank.rank}
 						class:pulse-red={i == 0 && pendingToolPoints > 0}
 					>
 						<h3 class="mb-1 text-base font-bold">
 							{#if rank.icon == 'SV'}
-								<FlagSpan class="text-sm" flag={data.player.favorite_server.server} />
-								{KNOWN_REGIONS[data.player.favorite_server.server.toUpperCase()] ||
-									'地区'}{rank.name}
+								<FlagSpan class="text-sm" {flag} />
+								{KNOWN_REGIONS[flag] || '地区'}{rank.name}
 							{:else}
 								{rank.icon}
 								{rank.name}
 							{/if}
 						</h3>
-						{#if i == 0 && rank.rank.rank}
+						{#if i == 0 && shown.rank.rank}
 							<p class="text-md">
 								<span class="text-sm">No.</span>{fakeRank()} - {fakePoints}pts
-								{#if rank.rank.pending || data.player.pending_unknown || pendingToolPoints}
+								{#if shown.rank.pending || data.player.pending_unknown || pendingToolPoints}
 									<span class="font-semibold text-blue-300"
-										>{' '}+{(rank.rank.pending || 0) + pendingToolPoints}</span
+										>{' '}+{(shown.rank.pending || 0) + pendingToolPoints}</span
 									>
 								{/if}
 							</p>
-						{:else if rank.rank.rank}
+						{:else if shown.rank.rank}
 							<p class="text-md">
-								<span class="text-sm">No.</span>{rank.rank.rank} - {rank.rank.points}pts
+								<span class="text-sm">No.</span>{shown.rank.rank} - {shown.rank.points}pts
 							</p>
-						{:else if rank.icon == 'SV'}
+						{:else if rank.icon == 'SV' && !shown.complete}
 							<p class="text-md">未进前 500 名</p>
 						{:else}
 							<p class="text-md">未获得</p>

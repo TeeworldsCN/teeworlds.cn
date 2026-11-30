@@ -1,9 +1,10 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { decodeAsciiURIComponent } from '$lib/link';
-import { ranks, regionalRanks } from '$lib/server/fetches/ranks';
+import { ranks } from '$lib/server/fetches/ranks';
 import { maps } from '$lib/server/fetches/maps';
 import { getSkin } from '$lib/server/ddtracker';
 import { getPlayer } from '$lib/server/players';
+import { getRegionRanks } from '$lib/server/region-ranks';
 import { findPlayerDemo, type PlayerDemo } from '$lib/server/fetches/watchable';
 
 const DDNET_FETCH_TIMEOUT = 15000;
@@ -112,6 +113,17 @@ export const GET: RequestHandler = async ({ params, setHeaders }) => {
 
 	const player = playerData;
 
+	// 地区服排行:官方排位页的前 500 名 + ddquery 补全
+	// (先发出去,和下面找回放那次请求并行,别让它们排队)
+	const favoriteRegion = player.favorite_server?.server as string | undefined;
+	const serverRanks = getRegionRanks(player.player, favoriteRegion);
+	// 常玩地区不是国服时,再多准备一份国服数据 —— 玩家页上有个「常玩服 / 国服」开关,
+	// 国服是全站的默认关注点,而且 ddquery 只有国服的全量榜。
+	const chnRanks =
+		favoriteRegion && favoriteRegion.toLowerCase() != 'chn'
+			? getRegionRanks(player.player, 'chn')
+			: null;
+
 	// remove useless activity data way past 365 days
 	if (player.activity && player.activity.length > 1) {
 		const date = player.activity[player.activity.length - 1]?.date;
@@ -160,22 +172,14 @@ export const GET: RequestHandler = async ({ params, setHeaders }) => {
 		}
 	}
 
-	// Regional server ranks
-	const favoriteServer = player.favorite_server;
-	const serverCache = await regionalRanks(favoriteServer.server);
-	if (serverCache) {
-		try {
-			const serverRanks = await serverCache.fetchCache();
-			player.server_points = serverRanks.result.ranks.points.find(
-				(rank: any) => rank.name == player.player
-			);
-			player.server_rank = serverRanks.result.ranks.rank.find(
-				(rank: any) => rank.name == player.player
-			);
-			player.server_team_rank = serverRanks.result.ranks.team.find(
-				(rank: any) => rank.name == player.player
-			);
-		} catch {}
+	// 地区服排行(玩家页的三张 "🇨🇳 …" 卡片)
+	const regional = await serverRanks;
+	if (regional && favoriteRegion) {
+		player.server_ranks = { ...regional, region: favoriteRegion.toUpperCase() };
+	}
+	if (chnRanks) {
+		const chn = await chnRanks;
+		if (chn) player.chn_ranks = { ...chn, region: 'CHN' };
 	}
 
 	const skin = (getSkin(player.player) || {}) as {

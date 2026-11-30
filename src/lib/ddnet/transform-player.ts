@@ -71,9 +71,43 @@ export function transformPlayerData(data: { player: any; skin: any; top_ranks?: 
 	];
 
 	// setup ranks
+	// 地区服的三张卡片可以在「常玩服 / 国服」之间切换(页头的开关),所以每条里
+	// 都带了国服那份数据。complete: 那个地区榜是否查全了 —— 查全了还说查不到,
+	// 就是真的没上榜(显示"未获得"而不是"未进前 500 名")。
+	type RegionPayload = {
+		region: string;
+		points?: { rank: number; points: number };
+		rank?: { rank: number; points: number };
+		team?: { rank: number; points: number };
+		complete: boolean;
+	};
+	const serverRanks = player.server_ranks as RegionPayload | undefined;
+	const chnRanks = player.chn_ranks as RegionPayload | undefined;
+	const regionRank = (icon: string, name: string, kind: 'points' | 'rank' | 'team') => ({
+		icon,
+		name,
+		region: serverRanks?.region || player.favorite_server?.server,
+		rank: serverRanks?.[kind] || {},
+		complete: !!serverRanks?.complete,
+		chn: chnRanks
+			? {
+					region: chnRanks.region,
+					rank: chnRanks[kind] || {},
+					complete: !!chnRanks.complete
+				}
+			: undefined
+	});
+
 	let ranks: {
 		icon: string;
 		name: string;
+		region?: string;
+		complete?: boolean;
+		chn?: {
+			region: string;
+			rank: { points?: number; rank?: number | null; pending?: number };
+			complete: boolean;
+		};
 		rank: {
 			points?: number;
 			rank?: number | null;
@@ -83,9 +117,9 @@ export function transformPlayerData(data: { player: any; skin: any; top_ranks?: 
 		{ icon: '🌎', name: '里程', rank: { ...player.points, pending: player.pending_points } },
 		{ icon: '👥', name: '团队排位分', rank: player.team_rank },
 		{ icon: '👤', name: '个人排位分', rank: player.rank },
-		{ icon: 'SV', name: '里程排名', rank: player.server_points || {} },
-		{ icon: 'SV', name: '个人排位', rank: player.server_rank || {} },
-		{ icon: 'SV', name: '团队排位', rank: player.server_team_rank || {} },
+		regionRank('SV', '里程排名', 'points'),
+		regionRank('SV', '个人排位', 'rank'),
+		regionRank('SV', '团队排位', 'team'),
 		{ icon: '📅', name: '近期里程 (近365天)', rank: player.points_last_year },
 		{ icon: '📅', name: '近期里程 (近30天)', rank: player.points_last_month },
 		{ icon: '📅', name: '近期里程 (近7天)', rank: player.points_last_week }

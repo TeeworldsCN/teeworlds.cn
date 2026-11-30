@@ -1,8 +1,8 @@
 import { encodeAsciiURIComponent } from '$lib/link';
-import { regionalRanks } from '$lib/server/fetches/ranks';
 import { findPlayerLatestDemo, type LatestPlayerDemo } from '$lib/server/fetches/watchable';
 import { allowedText } from '$lib/server/filter';
 import { getPlayer } from '$lib/server/players';
+import { getRegionRanks } from '$lib/server/region-ranks';
 import type { Handler } from '../protocol/types';
 import {
 	pointsErrorMarkdown,
@@ -52,16 +52,12 @@ export const handlePoints: Handler = async ({ platform, user, reply, args, nickn
 		return await reply.markdown(pointsNotFoundMarkdown(playerName, fromNickname));
 	}
 
-	const chnFetch = await regionalRanks('chn');
-	if (chnFetch) {
-		try {
-			const chnRanks = (await chnFetch.fetchCache()).result;
-			const chnSoloRank = chnRanks.ranks.rank.find((rank) => rank.name == playerName);
-			const chnTeamRank = chnRanks.ranks.team.find((rank) => rank.name == playerName);
-
-			player.chnRank = chnSoloRank;
-			player.chnTeam = chnTeamRank;
-		} catch {}
+	// 国服排位:官方地区页只有前 500 名,500 名之外的由 ddquery 的全量榜补上
+	// (ddquery 挂了就只剩前 500,没进榜的玩家少这两行,和以前一样)
+	const chnRanks = await getRegionRanks(player.name, 'chn');
+	if (chnRanks) {
+		player.chnRank = chnRanks.rank;
+		player.chnTeam = chnRanks.team;
 	}
 
 	// watchable 清单里该玩家最新的一条回放(拉不到就只是少了这一行)
