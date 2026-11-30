@@ -17,6 +17,7 @@
 	import { secondsToChineseTime, secondsToTime } from '$lib/helpers';
 	import { encodeAsciiURIComponent } from '$lib/link';
 	import type { MapRecord, RankInfo } from '$lib/server/fetches/ranks.js';
+	import type { RegionRanks } from '$lib/server/region-ranks.js';
 	import { tippy } from '$lib/tippy';
 	import {
 		faChevronDown,
@@ -178,6 +179,46 @@
 		return result;
 	};
 
+	// find top 500 ranks with search name; 前 500 之外的由 ddquery 的全量榜补上
+	const searchRanks = () => {
+		const result = searchRanksTop500();
+		// 地区页(没选地图类型时)的榜和 ddquery 里的地区全量榜是同一套
+		const extra = regionRanks;
+		if (!extra || extra.name != searchName) return result;
+		for (const ladder of ALL_LADDERS) {
+			if (result[ladder].length || !extra[ladder]) continue;
+			result[ladder] = [{ name: extra.name, ...extra[ladder] }];
+		}
+		return result;
+	};
+
+	// 搜索的玩家在地区页前 500 之外时,页面的 HTML 里根本没有他,只能单独问一下
+	let regionRanks = $state<(RegionRanks & { name: string }) | null>(null);
+
+	const fetchRegionRanks = async (name: string, region: string | null, type: string | null) => {
+		if (!region || type || !name) {
+			regionRanks = null;
+			return;
+		}
+		try {
+			const response = await fetch(
+				`/api/region-ranks?name=${encodeURIComponent(name)}&region=${encodeURIComponent(region)}`
+			);
+			regionRanks = response.ok ? { ...(await response.json()), name } : null;
+		} catch {
+			regionRanks = null;
+		}
+	};
+
+	// 输入时别每敲一个字就查一次
+	$effect(() => {
+		const name = searchName;
+		const region = regionSlug;
+		const type = typeSlug;
+		const timer = setTimeout(() => fetchRegionRanks(name, region, type), 300);
+		return () => clearTimeout(timer);
+	});
+
 	const MIN_QUERY_INTERVAL = 200;
 	let queryingName: string | null = null;
 	let queryListName: string | null = $state(null);
@@ -222,7 +263,7 @@
 		if (data.region == 'GLOBAL' && !data.type && queryListName) {
 			ranks = queryRanks();
 		} else if (searchName) {
-			ranks = searchRanksTop500();
+			ranks = searchRanks();
 		} else {
 			ranks = sliceRanks();
 		}
@@ -420,7 +461,12 @@
 							{#if data.region != 'GLOBAL' && !data.type && !searchName && serverFlag}
 								<span class="text-center">无记录，可能已停服</span>
 							{:else if (data.region != 'GLOBAL' || data.type) && searchName}
-								<span class="text-center">未进前 500 名</span>
+								<!-- ddquery 查全了还是没他,那就是真的没上榜 -->
+								<span class="text-center"
+									>{regionRanks && regionRanks.name == searchName && regionRanks.complete
+										? '未获得记录'
+										: '未进前 500 名'}</span
+								>
 							{:else}
 								<span class="text-center">未获得记录</span>
 							{/if}

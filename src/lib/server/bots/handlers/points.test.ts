@@ -6,6 +6,8 @@ let lookup: (name: string) => any = (name) => ({
 	name,
 	points: { points: 1, rank: 2 }
 });
+/** ddquery 里的国服全量榜(前 500 之外的玩家只有它有) */
+let ladders: Record<string, { rank: number; points: number }> | null = null;
 
 mock.module('$lib/server/players', () => ({
 	getPlayer: async (name: string) => {
@@ -16,6 +18,10 @@ mock.module('$lib/server/players', () => ({
 
 mock.module('$lib/server/fetches/ranks', () => ({
 	regionalRanks: async () => null
+}));
+
+mock.module('$lib/server/ddquery', () => ({
+	queryLadder: async () => ladders
 }));
 
 mock.module('$lib/server/fetches/watchable', () => ({
@@ -58,6 +64,7 @@ const run = async (options: { args?: string; bind?: string; nickname?: string } 
 
 beforeEach(() => {
 	queried = [];
+	ladders = null;
 	lookup = (name) => ({ name, points: { points: 1, rank: 2 } });
 });
 
@@ -106,5 +113,30 @@ describe('handlePoints 默认玩家名', () => {
 
 		expect(reply).toContain('未找到玩家');
 		expect(reply).not.toContain('群名片');
+	});
+});
+
+describe('handlePoints 国服排位', () => {
+	test('不在官方前 500 的国服排位由 ddquery 补上', async () => {
+		ladders = {
+			points: { rank: 21299, points: 816 },
+			rank: { rank: 1096, points: 25 },
+			teamrank: { rank: 1507, points: 25 }
+		};
+
+		const reply = await run({ args: 'TsFreddie' });
+
+		expect(reply).toContain('国服个人排位');
+		expect(reply).toContain('25pts');
+		expect(reply).toContain('₁₀₉₆');
+		expect(reply).toContain('₁₅₀₇');
+	});
+
+	test('ddquery 不可用时和以前一样不显示国服排位', async () => {
+		ladders = null;
+
+		const reply = await run({ args: 'TsFreddie' });
+
+		expect(reply).not.toContain('国服个人排位');
 	});
 });
