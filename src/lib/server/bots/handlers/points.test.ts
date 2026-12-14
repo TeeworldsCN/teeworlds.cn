@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import * as realDdquery from '$lib/server/ddquery';
 
 // 查分只看名字从哪来, 玩家数据/国服排行/回放都替换成固定结果
 let queried: string[] = [];
@@ -20,7 +21,10 @@ mock.module('$lib/server/fetches/ranks', () => ({
 	regionalRanks: async () => null
 }));
 
+// 只替换 queryLadder,真实导出原样保留(mock.module 全进程共享,
+// 掉了 createLadderQuery 会让 ddquery.test.ts 偶发炸掉)
 mock.module('$lib/server/ddquery', () => ({
+	...realDdquery,
 	queryLadder: async () => ladders
 }));
 
