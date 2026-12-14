@@ -4,7 +4,7 @@
 	<div>
 		<h3 class="mb-2 rounded-lg bg-slate-600 px-2 text-xl font-bold">🌎 里程</h3>
 		<div>
-			首次通过地图会近期里程（或称为通过分）。每张地图的难度由星星数量表示。不同类型的地图有不同的里程数据：
+			首次通过地图会获得里程（也称为通过分）。每张地图的难度用星星数量表示。不同类型的地图有不同的里程基数与倍率：
 		</div>
 		<table class="my-3 w-full table-auto overflow-hidden border border-slate-500">
 			<tbody>
@@ -40,6 +40,11 @@
 				</tr>
 				<tr class="odd:bg-slate-600 even:bg-slate-700">
 					<td class="px-2">古典（DDMaX）</td>
+					<td>0</td>
+					<td>4</td>
+				</tr>
+				<tr class="odd:bg-slate-600 even:bg-slate-700">
+					<td class="px-2">活动（Event）</td>
 					<td>0</td>
 					<td>4</td>
 				</tr>
