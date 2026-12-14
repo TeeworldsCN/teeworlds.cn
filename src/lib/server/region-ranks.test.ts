@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import * as realDdquery from '$lib/server/ddquery';
 
 // 两个数据源都换成固定结果:官方地区页(只有前 500)和 ddquery(全量)
 type OfficialRank = { rank: number; points: number; name: string };
@@ -21,7 +22,10 @@ mock.module('$lib/server/fetches/ranks', () => ({
 	}
 }));
 
+// 只替换 queryLadder,真实导出原样保留:bun 的 mock.module 是整个进程共享的,
+// 少了 createLadderQuery 会让同时跑的 ddquery.test.ts 直接炸掉(CI 上偶发)
 mock.module('$lib/server/ddquery', () => ({
+	...realDdquery,
 	queryLadder: async (player: string, variant: string) => {
 		ddqueryCalls.push({ player, variant });
 		return ladders;
