@@ -2,3 +2,5 @@ User-agent: *
 Disallow: /api/
 Disallow: /ddnet/players/
 Disallow: /ddnet/maps/
+Disallow: /ddnet/tv/
+Disallow: /ddnet/watch/
